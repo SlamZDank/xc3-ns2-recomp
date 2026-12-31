@@ -66,20 +66,34 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
-          $nx = (Get-Content tools/setup/deps.lock.json -Raw | ConvertFrom-Json).sources | Where-Object name -eq 'nxrecomp'
-          $tgz = "$env:RUNNER_TEMP\nxrecomp.tar.gz"
-          Invoke-WebRequest $nx.url -OutFile $tgz
-          if ((Get-FileHash $tgz).Hash -ne $nx.sha256) { throw 'nxrecomp hash mismatch' }
-          New-Item -ItemType Directory -Force third_party/nxrecomp | Out-Null
-          tar -xzf $tgz -C third_party/nxrecomp
-          if (-not (Test-Path third_party/nxrecomp/recomp)) {
-            $top = Get-ChildItem third_party/nxrecomp -Directory | Select-Object -First 1
-            Get-ChildItem $top.FullName -Force | Move-Item -Destination third_party/nxrecomp
+          # The pinned recompiler archive (tools/setup/deps.lock.json) is no longer downloadable. The 0.0.4 release carries
+          # the same recompiler with patches 0001-0005 applied; apply-patches adds the newer ones on top.
+          $rel = "$env:RUNNER_TEMP\release.zip"
+          Invoke-WebRequest https://github.com/MorpheusCode117/xc3-ns2-recomp/releases/download/0.0.4/XC3-package-dist-0.0.4.zip -OutFile $rel
+          if ((Get-FileHash $rel).Hash -ne '29ab955f627771f5e9da1606749fe9415189604d048e5491ce0306e4b1165738') { throw 'release hash mismatch' }
+          Expand-Archive $rel "$env:RUNNER_TEMP\release"
+          $from = "$env:RUNNER_TEMP\release"
+          New-Item -ItemType Directory -Force third_party/nxrecomp/recomp | Out-Null
+          foreach ($d in 'tools/python/Lib/site-packages/nxrecomp', 'tools/python/Lib/site-packages/games', 'third_party/nxrecomp/recomp/include') {
+            Copy-Item "$from/$d" third_party/nxrecomp/recomp -Recurse
+          }
+          Get-ChildItem third_party/nxrecomp -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+          # The release was made on Windows; the patches expect LF line endings.
+          Get-ChildItem third_party/nxrecomp -Recurse -File -Include *.py, *.h | ForEach-Object {
+            [IO.File]::WriteAllText($_.FullName, [IO.File]::ReadAllText($_.FullName).Replace("`r`n", "`n"))
           }
           # Its own repository, or git apply would silently skip patches inside the ignored folder.
           git -C third_party/nxrecomp init -q
+          git -C third_party/nxrecomp config core.autocrlf false
           ./tools/lifter/apply-patches.ps1
-          ./third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1
+          if ($LASTEXITCODE) { throw 'the recompiler patches did not apply' }
+          # The forge no longer serves the source archive; git still serves the commit, and the hash pins its content.
+          $ryu = "$env:RUNNER_TEMP\ryubing"
+          git init -q $ryu
+          git -C $ryu fetch -q --depth 1 https://git.ryujinx.app/projects/Ryubing.git a82350bb774f70fcbd41c9987bf67a3775409963
+          if ($LASTEXITCODE) { throw 'could not fetch the Ryujinx sources' }
+          git -C $ryu checkout -q FETCH_HEAD
+          ./third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1 -Ryubing $ryu
           ./third_party/fefw-recomp/tools/textures/scripts/fetch_third_party.ps1
 
       - name: Runtime, shader harness and embedded Python
