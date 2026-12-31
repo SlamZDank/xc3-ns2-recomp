@@ -1,0 +1,112 @@
+name: Dist package
+
+on:
+  push:
+    branches: [dist]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dist:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Ninja, Zig, Vulkan SDK, FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          $t = $env:RUNNER_TEMP
+
+          Invoke-WebRequest https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip -OutFile $t\zig.zip
+          if ((Get-FileHash $t\zig.zip).Hash -ne 'b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428') { throw 'zig hash mismatch' }
+          Expand-Archive $t\zig.zip $t\zig-x
+          $zig = (Get-ChildItem $t\zig-x -Directory | Select-Object -First 1).FullName
+          "XC3_ZIG=$zig\zig.exe" >> $env:GITHUB_ENV
+
+          $v = '1.4.363.0'
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/vulkansdk-windows-X64-$v.exe" -OutFile $t\vulkan.exe
+          Start-Process $t\vulkan.exe -ArgumentList '--accept-licenses --default-answer --confirm-command install' -Wait
+          "VULKAN_SDK=C:\VulkanSDK\$v" >> $env:GITHUB_ENV
+          "C:\VulkanSDK\$v\Bin" >> $env:GITHUB_PATH
+
+          Invoke-WebRequest https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip -OutFile $t\ffmpeg.zip
+          Expand-Archive $t\ffmpeg.zip $t\ffmpeg
+          $ff = "$t\ffmpeg\ffmpeg-master-latest-win64-gpl-shared"
+          if (-not (Test-Path $ff\bin\avcodec-63.dll)) { throw 'this FFmpeg build has no avcodec-63.dll' }
+          "NXRT_FFMPEG_DIR=$ff" >> $env:GITHUB_ENV
+          "NX_LLVM=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - name: libvpx and libvorbis
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install libvpx:x64-windows-static libvorbis:x64-windows-static
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+
+      - name: Recompiler, shader translator and texture sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $nx = (Get-Content tools/setup/deps.lock.json -Raw | ConvertFrom-Json).sources | Where-Object name -eq 'nxrecomp'
+          $tgz = "$env:RUNNER_TEMP\nxrecomp.tar.gz"
+          Invoke-WebRequest $nx.url -OutFile $tgz
+          if ((Get-FileHash $tgz).Hash -ne $nx.sha256) { throw 'nxrecomp hash mismatch' }
+          New-Item -ItemType Directory -Force third_party/nxrecomp | Out-Null
+          tar -xzf $tgz -C third_party/nxrecomp
+          if (-not (Test-Path third_party/nxrecomp/recomp)) {
+            $top = Get-ChildItem third_party/nxrecomp -Directory | Select-Object -First 1
+            Get-ChildItem $top.FullName -Force | Move-Item -Destination third_party/nxrecomp
+          }
+          # Its own repository, or git apply would silently skip patches inside the ignored folder.
+          git -C third_party/nxrecomp init -q
+          ./tools/lifter/apply-patches.ps1
+          ./third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1
+          ./third_party/fefw-recomp/tools/textures/scripts/fetch_third_party.ps1
+
+      - name: Runtime, shader harness and embedded Python
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+          }
+          ./tools/build/build-release.ps1 -SkipExe
+
+      - name: Launcher
+        shell: pwsh
+        working-directory: launcher
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run tauri build -- --no-bundle
+
+      - name: Package
+        shell: pwsh
+        run: |
+          ./tools/build/make-package.ps1 -Out dist/XC3-package -Zig (Split-Path $env:XC3_ZIG)
+          ./tools/build/zip-package.ps1 -Package dist/XC3-package -OutDir dist/out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XC3-package
+          path: dist/out/*
+          compression-level: 0
