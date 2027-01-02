@@ -1991,8 +1991,40 @@ def junction(link, target, r):
     if r.dry:
         return 0
     link.parent.mkdir(parents=True, exist_ok=True)
-    return subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    try:
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        made = False
+    if made and link.is_dir():
+        return 0
+    return copy_folder(link, target, r)
+
+
+def copy_folder(link, target, r):
+    """Stand in for a junction on a drive that cannot hold one (exFAT, FAT32, some network and Wine drives).
+
+    Files are hard-linked where the drive allows it, which takes no space, and copied where it does not. The folder
+    gets its final name only once it is complete, so an interrupted copy is never taken for the game's files.
+    """
+    def place(source, dest):
+        try:
+            os.link(source, dest)
+        except OSError:
+            shutil.copy2(source, dest)
+
+    r.log("  this drive cannot make a shortcut; copying %s instead (large folders take a while and need the space)" % target)
+    partial = link.with_name(link.name + ".copying")
+    try:
+        if partial.exists():
+            shutil.rmtree(partial)
+        shutil.copytree(target, partial, copy_function=place)
+        os.replace(partial, link)
+    except (OSError, shutil.Error) as exc:
+        r.log("  copy failed: %s" % str(exc)[:300])
+        shutil.rmtree(partial, ignore_errors=True)
+        return 1
+    return 0
 
 
 def link_boot_romfs(r, repo, install):
