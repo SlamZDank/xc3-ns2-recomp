@@ -605,14 +605,43 @@ ZIG_FLAGS = ["-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-w", "-fno-e
 _CPU_VARIANTS = {}
 
 
-def package_tools(repo):
-    """(python, zig, xc3_rt.lib) when repo is a release package, else None."""
-    py = repo / "tools" / "python" / "python.exe"
-    zig = repo / "tools" / "build" / "zig" / "zig.exe"
-    lib = repo / "runtime" / "xc3_rt.lib"
-    if py.is_file() and zig.is_file() and lib.is_file():
-        return py, zig, lib
+def find_zig(repo):
+    """The zig to use: XC3_ZIG if it points at a real file, else the bundled zig.
+
+    A packaged zig sometimes cannot resolve its own exe path (error "unable to find zig self exe
+    path") when the package lives on a SUBST, network or junctioned drive, and exits before it
+    compiles anything. XC3_ZIG lets the player point at a zig on a local drive; the name matches
+    what tools/build/build-release.ps1 already honours, so a checkout and a package install find
+    zig the same way. XC3_ZIG wins when set, because the whole reason to set it is that the
+    bundled zig is the one that will not start.
+    """
+    env_zig = os.environ.get("XC3_ZIG")
+    if env_zig:
+        p = Path(env_zig)
+        if p.is_file():
+            return p
+    bundled = repo / "tools" / "build" / "zig" / "zig.exe"
+    if bundled.is_file():
+        return bundled
     return None
+
+
+def package_tools(repo):
+    """(python, zig, xc3_rt.lib) when repo is a release package, else None.
+
+    py and lib must both be at their package paths - that is what makes a folder a package (a
+    checkout uses system python and builds xc3_rt.lib with cmake). Zig comes from find_zig, so
+    either the bundled copy or XC3_ZIG can supply it; if neither does, this is not a usable
+    package and the caller falls back to the checkout path.
+    """
+    py = repo / "tools" / "python" / "python.exe"
+    lib = repo / "runtime" / "xc3_rt.lib"
+    if not (py.is_file() and lib.is_file()):
+        return None
+    zig = find_zig(repo)
+    if zig is None:
+        return None
+    return py, zig, lib
 
 
 # ---- app/ layout (issue #92 phase 2) ---------------------------------------------------------------------------
@@ -3095,7 +3124,7 @@ def main():
             if package_tools(repo) is not None:
                 out["reason"] = "the payload is still in the flat layout: the migration did not finish"
             else:
-                out["reason"] = ("not a release package: tools/python/python.exe, tools/build/zig/zig.exe "
+                out["reason"] = ("not a release package: tools/python/python.exe, tools/build/zig/zig.exe (or XC3_ZIG) "
                                  "or runtime/xc3_rt.lib is missing")
             # stdout carries the JSON the launcher parses; a human watching the console gets the same line.
             sys.stderr.write("migrate-layout: %s\n" % out["reason"])
@@ -3166,7 +3195,7 @@ def main():
         # "unpack the package again".
         if a.package or repo.name.lower() == "app":
             r.log("ERROR   %s is a release install but the package payload is incomplete" % repo)
-            r.log("        expected tools/python/python.exe, tools/build/zig/zig.exe and runtime/xc3_rt.lib")
+            r.log("        expected tools/python/python.exe, tools/build/zig/zig.exe (or XC3_ZIG) and runtime/xc3_rt.lib")
             r.log("        unpack the release package again over this folder; nothing was changed")
             r.write_status(state="error", note="the package payload is incomplete")
             return 2
